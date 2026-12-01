@@ -278,6 +278,7 @@ body[data-load] .load-note { display: block; }
         <label class="src"><svg viewBox="0 0 40 40" fill="none" stroke="#111" stroke-width="2.6" stroke-linejoin="round"><rect x="5" y="6" width="30" height="28" rx="1"/><path d="M5 30l9-9 7 6 5-4 9 8"/><circle cx="14" cy="14" r="2" fill="#111"/></svg>相簿 Photos<input id="snapAlbum" type="file" accept="image/*"></label>
       </div>
     </div>
+      <p class="empty" id="photoStatus" role="status" hidden></p>
       <div class="need-data" id="mineWrap" hidden>
         <div class="mine-head"><span>我的色卡 My swatches</span><button class="link" type="button" id="editMine">編輯 Edit</button></div>
         <div class="swatches" id="mine"></div>
@@ -369,10 +370,9 @@ const solesOf = (k = state.style) => STYLES[k].soles || DEFAULT_SOLES;
 const soleOf = (k = state.style) => solesOf(k).find(s => s.name === state.sole) || solesOf(k)[0];
 // A style may offer only some lace colours (st.laces, e.g. ["Black", "White"]); otherwise all of them.
 const lacesOf = (st = STYLES[state.style]) => { const l = (st.laces || []).filter(n => LACES[n]); return l.length ? l : Object.keys(LACES); };
-const laceOf = (st = STYLES[state.style]) => lacesOf(st).includes(state.lace) ? state.lace : lacesOf(st)[0];
+const laceOf = (st = STYLES[state.style], lace = state.lace) => lacesOf(st).includes(lace) ? lace : lacesOf(st)[0];
 // The drawing as shown: the style's own, or the one its chosen sole brings.
-function artOf(k = state.style) {
-  const so = soleOf(k);
+function artOf(k = state.style, so = soleOf(k)) {
   // A sole with its own drawing measures and traces that drawing afresh (_prep, _seen, _mid), never the base drawing's.
   return so.style ? (so._st ||= { ...STYLES[k], ...so.style, seen: so.style.seen, soles: undefined, _prep: undefined, _seen: undefined, _mid: undefined }) : STYLES[k];
 }
@@ -388,12 +388,13 @@ const PART_ZH = { front: "前片", rear: "後片", back: "後片", toe: "鞋頭"
   counter: "後跟片", heel: "鞋跟", strap: "繫帶", buckle: "釦子", eyestay: "鞋眼片", collar: "鞋口", "heel tab": "後拉帶", elastic: "鬆緊帶", laces: "鞋帶", middle: "中片" };
 const partZh = n => PART_ZH[String(n || "").trim().toLowerCase()] || n || "";
 const partLabel = (f, p, gap = "", k = state.style) => f + gap + (isHeel(p, k) ? "高跟 Heel" : partsOf(k).filter(q => !isHeel(q, k)).indexOf(p) + 1);
+function dataUrlBlob(dataUrl) {
+  const [head, b64] = dataUrl.split(","), bin = atob(b64), bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: head.slice(5, head.indexOf(";")) });
+}
 function toBlobUrl(dataUrl) {
-  try {
-    const [head, b64] = dataUrl.split(","), bin = atob(b64), bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return URL.createObjectURL(new Blob([bytes], { type: head.slice(5, head.indexOf(";")) }));
-  } catch { return dataUrl; }
+  try { return URL.createObjectURL(dataUrlBlob(dataUrl)); } catch { return dataUrl; }
 }
 PRINTS.forEach(p => p.url = toBlobUrl(p.src));
 
@@ -402,11 +403,70 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
 };
 
-// Swatches customers photograph in the shop. They live only in this phone's browser.
-let myPhotos = store.get("scs-photos", []);
-// Customers' own photos are called 顏色 1, 顏色 2…; ones saved earlier as "My swatch N" are shown that way too.
-myPhotos.forEach(m => { if (/^My swatch \d+$/.test(m.name)) m.name = `顏色 ${m.n}`; });
-const addMyPhotos = () => myPhotos.forEach(m => PRINT[m.key] = { ...m, mine: true, kind: "leather" });
+// Customer photos stay in this browser. Keep the old IDs when moving photos into IndexedDB.
+const LEGACY_PHOTOS = "scs-photos";
+const MAX_PHOTOS = 12;
+let myPhotos = [], photoDb, photosReady = false, photoBusy = false;
+function photoStatus(message) {
+  const status = $("photoStatus");
+  status.textContent = message;
+  status.hidden = !message;
+}
+function updatePhotoRecords(change) {
+  return new Promise((resolve, reject) => {
+    const tx = photoDb.transaction("photos", "readwrite"), photos = tx.objectStore("photos");
+    const request = photos.get("library");
+    let next, error;
+    request.onsuccess = () => {
+      try {
+        next = change(request.result);
+        photos.put(next, "library");
+      } catch (err) {
+        error = err;
+        tx.abort();
+      }
+    };
+    tx.oncomplete = () => resolve(next);
+    tx.onabort = () => reject(error || tx.error || new Error("Photo storage transaction failed"));
+  });
+}
+function showPhotoRecords(records) {
+  const previous = new Map(myPhotos.map(photo => [photo.key, photo]));
+  myPhotos = records.map(photo => {
+    if (previous.has(photo.key)) return previous.get(photo.key);
+    const name = /^My swatch \d+$/.test(photo.name) ? `顏色 ${photo.n}` : photo.name;
+    const visible = { ...photo, name, url: photo.blob ? URL.createObjectURL(photo.blob) : photo.url };
+    PRINT[photo.key] = { ...visible, mine: true, kind: "leather" };
+    return visible;
+  });
+  const keys = new Set(myPhotos.map(photo => photo.key));
+  for (const [key, photo] of previous) {
+    if (keys.has(key)) continue;
+    if (photo.blob) URL.revokeObjectURL(photo.url);
+    delete PRINT[key];
+    for (const foot of ["L", "R"]) for (const part of PARTS) {
+      if (state[foot][part].p === key) state[foot][part].p = null;
+    }
+  }
+}
+async function loadPhotos() {
+  const legacy = store.get(LEGACY_PHOTOS, []);
+  try {
+    photoDb = await new Promise((resolve, reject) => {
+      const request = indexedDB.open("aika-play-photos", 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("photos");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = request.onblocked = () => reject(request.error || new Error("Photo storage unavailable"));
+    });
+    const records = await updatePhotoRecords(existing => existing ?? legacy.map(({ url, ...photo }) => ({ ...photo, blob: dataUrlBlob(url) })));
+    showPhotoRecords(records);
+    photosReady = true;
+    try { localStorage.removeItem(LEGACY_PHOTOS); } catch {}
+  } catch {
+    showPhotoRecords(legacy);
+    photoStatus("暫時無法讀寫照片儲存空間。請重新整理後再試。 · Photo storage unavailable. Reload to try again.");
+  }
+}
 // The shop's own swatch photos, published (cropped, listed in swatches.json) by the aika_swatches site. The file name is the swatch's code.
 const SWATCH_SITE = "https://willmore-pixel.github.io/aika_swatches/";
 let SHOP = [];
@@ -419,7 +479,7 @@ const fetchJson = async name => {
 };
 async function loadShop() {
   try {
-    SHOP = (await fetchJson("swatches.json")).map(x => ({ key: "shop/" + x.file, name: x.name, kind: x.kind, url: SWATCH_SITE + x.file, shop: true, cm: x.cm }));
+    SHOP = (await fetchJson("swatches.json")).map(x => ({ key: "shop/" + x.file, name: x.name, kind: x.kind, url: SWATCH_SITE + x.file + (x.v ? "?v=" + encodeURIComponent(x.v) : ""), shop: true, cm: x.cm }));
     LOAD.shop = "ok";
   } catch { LOAD.shop = "fail"; }
   SHOP.forEach(x => PRINT[x.key] = x);
@@ -432,7 +492,6 @@ async function loadStyles() {
   } catch { LOAD.styles = "fail"; return; }
   if (!STYLES[state.style]) state.style = Object.keys(STYLES)[0];
 }
-addMyPhotos();
 
 // Each foot has its own parts: state.L.a is the left shoe's part A (shown as L1).
 const blank = () => Object.fromEntries(PARTS.map(p => [p, { c: null, p: null }]));
@@ -443,7 +502,10 @@ if (state.sole === "厚底") state.sole = "登山底";
 ["L", "R"].forEach(f => { state[f] = state[f] || {}; PARTS.forEach(p => state[f][p] = state[f][p] || { c: null, p: null }); });
 const tidyState = () => ["L", "R"].forEach(f => PARTS.forEach(p => {
   const s = state[f][p] = state[f][p] || { c: null, p: null };
-  if (s.p && !PRINT[s.p]) s.p = null;
+  // A shop swatch may be missing only because its catalog did not load.
+  if (s.p && !PRINT[s.p] &&
+      !(LOAD.shop !== "ok" && s.p.startsWith("shop/")) &&
+      !(!photosReady && s.p.startsWith("mine"))) s.p = null;
 }));
 // The part a swatch goes to ("L:a", "R:b"…): one at a time. The left shoe's first part starts chosen.
 const firstSel = () => new Set(["L:" + partsOf()[0]]);
@@ -460,15 +522,14 @@ const same = (x, y) => (x || "").toLowerCase() === (y || "").toLowerCase();
 // Swatch photos (the shop's and customers') show at the size their camera frame was set to, 5–30 cm (it.cm; older ones
 // 30 cm), kept as the original photo (the drawing knows its units per cm, taking the shoe as about 26 cm long). The demo prints keep their old repeat (~6.5 cm).
 const SWATCH_CM = 30, DEMO_CM = 6.5;
-let urlOf = it => it.url;  // swapped for inline copies while the picture is drawn
 // Prints lie with the top of the photo pointing right (towards the heel), except on the parts a style lists in
 // st.up (counters, heels…), where it points up. Never mirrored: on a left top view drawn as the right one flipped,
 // the print is flipped back. Each piece of a part gets its own copy, with the photo's middle on the piece's middle
 // ([cx, cy], see pieceMiddle).
-function patternDef(id, key, st, part, flipped, [cx, cy]) {
-  const it = PRINT[key], size = (it.mine || it.shop ? it.cm || SWATCH_CM : DEMO_CM) * st.pxPerCm;
+function patternDef(id, it, st, part, flipped, [cx, cy]) {
+  const size = (it.mine || it.shop ? it.cm || SWATCH_CM : DEMO_CM) * st.pxPerCm;
   const turn = `${flipped ? `matrix(1 0 0 -1 0 ${2 * cy}) ` : ""}${(st.up || []).includes(part) ? "" : `rotate(90 ${cx} ${cy})`}`;
-  return `<pattern id="${id}" patternUnits="userSpaceOnUse" x="${cx - size / 2}" y="${cy - size / 2}" width="${size}" height="${size}"${turn.trim() ? ` patternTransform="${turn.trim()}"` : ""}><image href="${urlOf(it)}" width="${size}" height="${size}" preserveAspectRatio="xMidYMid slice"/></pattern>`;
+  return `<pattern id="${id}" patternUnits="userSpaceOnUse" x="${cx - size / 2}" y="${cy - size / 2}" width="${size}" height="${size}"${turn.trim() ? ` patternTransform="${turn.trim()}"` : ""}><image href="${it.url}" width="${size}" height="${size}" preserveAspectRatio="xMidYMid slice"/></pattern>`;
 }
 
 // Measure a drawing once: where the top view ends and the side view starts, and which small filled marks
@@ -691,13 +752,14 @@ async function traceSeen(st, i) {
 // The drawing for one foot, with each filled area replaced by its colour or swatch, clipped to that area's exact shape.
 // Chosen parts get a grey dashed outline around what can be seen of them.
 function artMarkup(st, prefix, foot, opts = {}) {
-  const parts = state[foot], [bx, by, bw, bh] = st.bb, chosen = opts.chosen || new Set();
+  const { design = state, prints = PRINT } = opts;
+  const parts = design[foot], [bx, by, bw, bh] = st.bb, chosen = opts.chosen || new Set();
   const shape = it => `d="${it.d}"${it.t ? ` transform="${it.t}"` : ""}`;
-  const printed = p => !isHw(st, p) && parts[p].p && PRINT[parts[p].p];
-  const fillFor = (p, i) => p === st.lace ? LACES[laceOf(st)] : p === st.buckle ? `url(#${prefix}-buckle)` : printed(p) ? `url(#${prefix}-pt${i})` : parts[p].c || "#FFFFFF";
+  const printed = p => !isHw(st, p) && parts[p].p && prints[parts[p].p];
+  const fillFor = (p, i) => p === st.lace ? LACES[laceOf(st, design.lace)] : p === st.buckle ? `url(#${prefix}-buckle)` : printed(p) ? `url(#${prefix}-pt${i})` : parts[p].c || "#FFFFFF";
   const soleMap = opts.soleMap || {};
-  let defs = st.items.map((it, i) => typeof it !== "string" && printed(it.part) ? patternDef(`${prefix}-pt${i}`, parts[it.part].p, st, it.part, opts.flipped, pieceMiddle(st, i, opts.box)) : "").join("") +
-    (st.buckle ? buckleDef(`${prefix}-buckle`, state.buckle) : "");
+  let defs = st.items.map((it, i) => typeof it !== "string" && printed(it.part) ? patternDef(`${prefix}-pt${i}`, printed(it.part), st, it.part, opts.flipped, pieceMiddle(st, i, opts.box)) : "").join("") +
+    (st.buckle ? buckleDef(`${prefix}-buckle`, design.buckle) : "");
   let n = 0, outline = "";
   const traced = {};  // traced outlines, keyed by the item they go just before: the next laces, so the laces lie over them
   const parts2 = st.items.map((it, i) => {
@@ -728,8 +790,9 @@ function artMarkup(st, prefix, foot, opts = {}) {
 // right one mirrored (the drawings show the right shoe), with the insole lettering turned back so it still reads;
 // a drawing with a top view for each foot shows the left foot's own (its lettering turned back too if drawn mirrored).
 function drawView(svg, styleKey, foot, view, prefix, opts = {}) {
-  const st = artOf(styleKey), pr = prep(st), pad = 3;
-  opts = { ...opts, soleMap: soleOf(styleKey).map };
+  const { design = state, prints = PRINT, sole = soleOf(styleKey) } = opts;
+  const st = artOf(styleKey, sole), pr = prep(st), pad = 3;
+  opts = { ...opts, soleMap: sole.map };
   const own = foot === "L" && view === "top" && pr.topL;
   const box = view === "all" || !pr.side ? null : own ? pr.topL : view === "top" ? pr.top : pr.side;
   const vb = box ? [box.x0 - pad, box.y0 - pad, box.x1 - box.x0 + 2 * pad, box.y1 - box.y0 + 2 * pad] : st.viewBox.split(/[\s,]+/).map(Number);
@@ -744,7 +807,7 @@ function drawView(svg, styleKey, foot, view, prefix, opts = {}) {
     if (el) el.setAttribute("transform", `matrix(1 0 0 -1 0 ${2 * g.cy}) ${el.getAttribute("transform") || ""}`);
   }
   // A part in fabric has no brogue holes (they are punched in leather only).
-  const fabric = p => { const s = (state[foot] || {})[p], it = s && s.p && PRINT[s.p]; return !!it && !it.mine && it.kind !== "leather"; };
+  const fabric = p => { const s = design[foot]?.[p], it = s?.p && prints[s.p]; return !!it && !it.mine && it.kind !== "leather"; };
   const groups = svg.querySelectorAll("g[data-i]"), byI = {};
   groups.forEach(g => byI[g.dataset.i] ||= g);
   for (const h of pr.holes) if (fabric(h.part)) byI[h.i]?.querySelectorAll(LEAVES)[h.j]?.setAttribute("display", "none");
@@ -785,7 +848,7 @@ const isPrint = it => it.startsWith("print:");
 // A shop swatch's file name is "編號 (名稱)", e.g. "cw-01(黑色牛皮)": split it into its code and its name (either bracket kind, closing one optional).
 // Same rule as the upload page: "編號 (名稱)" with plain brackets; full-width brackets（）are part of a name (蕾絲豬皮（粉）).
 const splitName = n => { const m = /^([^()]+?)\s*\((.+)\)$/.exec(n || ""); return m ? [m[1].trim(), m[2].trim()] : [n || "", ""]; };
-const codeOf = s => s.p ? (PRINT[s.p] || {}).name || "—" : s.c ? CODE[s.c.toLowerCase()] || s.c.toUpperCase() : "—";
+const codeOf = (s, prints = PRINT) => s.p ? (prints[s.p] || {}).name || "—" : s.c ? CODE[s.c.toLowerCase()] || s.c.toUpperCase() : "—";
 const has = (s, it) => isPrint(it) ? s.p === it.slice(6) : !s.p && same(s.c, it);
 const onAll = it => sel.size > 0 && [...sel].every(k => has(state[k[0]][k.slice(2)], it));
 // Some parts take only leather or only fabric (st.only = { a: "leather", c: "fabric" }). Colours count as leather;
@@ -801,26 +864,51 @@ const fitKinds = () => ["L", "R"].forEach(f => partsOf().forEach(p => {
 
 function tile(it, removable) {
   const p = isPrint(it) && PRINT[it.slice(6)], name = p ? p.name : CODE[it.toLowerCase()];
-  const look = p ? `background-image:url('${p.url}')` : `background:${it}`;
-  const [code, nm] = splitName(name);  // the panel shows the name, or the code when there is none
-  return `<figure class="swc"><button class="sw" type="button" title="${name}" aria-label="${name}" aria-pressed="${onAll(it)}"${fitsSel(it) ? "" : ' aria-disabled="true"'} data-it="${it}" style="${look}">${removable ? '<span class="x" aria-hidden="true">×</span>' : ""}</button><figcaption${fitsSel(it) ? "" : ' class="off"'}><span>${nm || code}</span></figcaption></figure>`;
+  const [code, nm] = splitName(name);
+  const allowed = fitsSel(it);
+  const figure = document.createElement("figure");
+  figure.className = "swc";
+  const button = document.createElement("button");
+  button.className = "sw";
+  button.type = "button";
+  button.title = name || "";
+  button.dataset.it = it;
+  button.setAttribute("aria-label", name || "");
+  button.setAttribute("aria-pressed", String(onAll(it)));
+  if (!allowed) button.setAttribute("aria-disabled", "true");
+  if (p) button.style.backgroundImage = `url(${JSON.stringify(p.url)})`;
+  else button.style.background = it;
+  if (removable) {
+    const mark = document.createElement("span");
+    mark.className = "x";
+    mark.setAttribute("aria-hidden", "true");
+    mark.textContent = "×";
+    button.append(mark);
+  }
+  button.addEventListener("click", () => {
+    if (editing && button.closest("#mine")) return removePhoto(it.slice(6));
+    if (fitsSel(it)) pick(it);
+  });
+  const caption = document.createElement("figcaption"), label = document.createElement("span");
+  if (!allowed) caption.className = "off";
+  label.textContent = nm || code;
+  caption.append(label);
+  figure.append(button, caption);
+  return figure;
 }
 function renderSwatches() {
   const mine = [...myPhotos].reverse().map(m => "print:" + m.key);
   $("mineWrap").hidden = !mine.length;
   if (!mine.length) editing = false;
-  $("mine").innerHTML = mine.map(it => tile(it, editing)).join("");
+  $("mine").replaceChildren(...mine.map(it => tile(it, editing)));
   $("editMine").textContent = editing ? "完成 Done" : "編輯 Edit";
   const leather = [...SHOP.filter(x => x.kind === "leather").map(x => "print:" + x.key), ...(SAMPLES ? COLOURS.map(c => c[1]) : [])];
   const fabric = [...SHOP.filter(x => x.kind !== "leather"), ...(SAMPLES ? PRINTS : [])].map(x => "print:" + x.key);
   const none = LOAD.shop === "fail" ? `<p class="empty">讀不到色卡，請檢查網路再重新整理<br>Can't load swatches. Check your connection and reload.</p>` : "";
-  $("leather").innerHTML = leather.map(it => tile(it)).join("") || none || `<p class="empty">還沒有皮料色卡 · No leather swatches yet</p>`;
-  $("fabric").innerHTML = fabric.map(it => tile(it)).join("") || none || `<p class="empty">還沒有布料色卡 · No fabric swatches yet</p>`;
-  document.querySelectorAll(".sw[data-it]").forEach(b => b.addEventListener("click", () => {
-    const it = b.dataset.it;
-    if (editing && b.closest("#mine")) return removePhoto(it.slice(6));
-    if (fitsSel(it)) pick(it);
-  }));
+  if (leather.length) $("leather").replaceChildren(...leather.map(it => tile(it)));
+  else $("leather").innerHTML = none || `<p class="empty">還沒有皮料色卡 · No leather swatches yet</p>`;
+  if (fabric.length) $("fabric").replaceChildren(...fabric.map(it => tile(it)));
+  else $("fabric").innerHTML = none || `<p class="empty">還沒有布料色卡 · No fabric swatches yet</p>`;
 }
 
 // Tapping a swatch puts it on every chosen part; tapping it again (once all chosen parts have it) takes it off.
@@ -1013,22 +1101,43 @@ new IntersectionObserver(([e]) => $("mini").classList.toggle("show", !e.isInters
 $("mini").addEventListener("click", () => $("stage").scrollIntoView({ behavior: "smooth" }));
 
 // ---- Customers' own swatch photos ----
-function saveSwatch(src, sx, sy, side) {
-  const c = document.createElement("canvas");
-  c.width = c.height = 640;
-  c.getContext("2d").drawImage(src, sx, sy, side, side, 0, 0, 640, 640);
-  const n = myPhotos.reduce((m, p) => Math.max(m, p.n), 0) + 1;
-  const m = { key: "mine" + Date.now(), n, name: `顏色 ${n}`, cm: camCm, url: c.toDataURL("image/jpeg", 0.85) };
-  myPhotos.push(m);
-  while (myPhotos.length > 12) removePhoto(myPhotos[0].key, true);
-  store.set("scs-photos", myPhotos); addMyPhotos();
-  if (sel.size) pick("print:" + m.key); else renderSwatches();
+async function saveSwatch(src, sx, sy, side) {
+  if (photoBusy) return;
+  if (!photosReady) return photoStatus("無法儲存照片，請重新整理後再試。 · Could not save photo. Reload to try again.");
+  photoBusy = true;
+  photoStatus("儲存照片中… · Saving photo…");
+  const cm = camCm, selection = sel, style = state.style;
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 640;
+    canvas.getContext("2d").drawImage(src, sx, sy, side, side, 0, 0, 640, 640);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.85));
+    if (!blob) throw new Error("Could not encode photo");
+    const key = "mine" + crypto.randomUUID();
+    const records = await updatePhotoRecords(existing => {
+      const n = existing.reduce((max, photo) => Math.max(max, photo.n), 0) + 1;
+      return [...existing, { key, n, name: `顏色 ${n}`, cm, blob }].slice(-MAX_PHOTOS);
+    });
+    showPhotoRecords(records);
+    if (selection === sel && style === state.style && sel.size) pick("print:" + key);
+    else { save(); renderStage(); renderSwatches(); renderStyles(); }
+    photoStatus("照片已儲存 · Photo saved");
+  } catch {
+    photoStatus("照片儲存失敗，請確認瀏覽器可用空間後再試。 · Could not save photo. Check browser storage and try again.");
+  } finally { photoBusy = false; }
 }
-function removePhoto(key, quiet) {
-  myPhotos = myPhotos.filter(m => m.key !== key); delete PRINT[key];
-  ["L", "R"].forEach(f => PARTS.forEach(p => { if (state[f][p].p === key) state[f][p].p = null; }));
-  if (quiet) return;
-  store.set("scs-photos", myPhotos); save(); renderStage(); renderSwatches(); renderStyles();
+async function removePhoto(key) {
+  if (photoBusy) return;
+  if (!photosReady) return photoStatus("無法刪除照片，請重新整理後再試。 · Could not delete photo. Reload to try again.");
+  photoBusy = true;
+  try {
+    const records = await updatePhotoRecords(existing => existing.filter(photo => photo.key !== key));
+    showPhotoRecords(records);
+    save(); renderStage(); renderSwatches(); renderStyles();
+    photoStatus("照片已刪除 · Photo deleted");
+  } catch {
+    photoStatus("照片刪除失敗，請再試一次。 · Could not delete photo. Try again.");
+  } finally { photoBusy = false; }
 }
 ["snapCam", "snapAlbum"].forEach(id => $(id).addEventListener("change", e => { if (e.target.files[0]) openCrop(e.target.files[0]); e.target.value = ""; }));
 $("snapCam").addEventListener("click", e => { if (navigator.mediaDevices?.getUserMedia) { e.preventDefault(); openCam($("snapCam")); } });
@@ -1170,14 +1279,24 @@ $("camShot").addEventListener("click", () => {
 // ---- The saved picture (layout from the shop's design): the pair from above, the side view,
 // size and date, then every part's swatch with its code. ----
 const loadImg = src => new Promise((ok, bad) => { const i = new Image(); i.onload = () => ok(i); i.onerror = bad; i.src = src; });
-const asDataUrl = async url => {
-  if (url.startsWith("data:")) return url;
-  const blob = await (await fetch(url)).blob();
-  return new Promise(ok => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(blob); });
+const asDataUrl = async source => {
+  let blob = source;
+  if (typeof source === "string") {
+    if (source.startsWith("data:")) return source;
+    const response = await fetch(source);
+    if (!response.ok) throw new Error(`Swatch image request failed (${response.status})`);
+    blob = await response.blob();
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reader.onabort = () => reject(new Error("Could not read swatch image"));
+    reader.readAsDataURL(blob);
+  });
 };
-async function viewImage(foot, view, w) {
+async function viewImage(foot, view, w, options) {
   const svg = document.createElementNS(NS, "svg");
-  const vb = drawView(svg, state.style, foot, view, "dl" + foot + view);
+  const vb = drawView(svg, options.design.style, foot, view, "dl" + foot + view, options);
   const h = Math.round(w * vb[3] / vb[2]);
   svg.setAttribute("width", w); svg.setAttribute("height", h); svg.setAttribute("xmlns", NS);
   const src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(new XMLSerializer().serializeToString(svg));
@@ -1185,98 +1304,101 @@ async function viewImage(foot, view, w) {
 }
 function roundRect(ctx, x, y, w, h, r) { ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h); }
 async function makePicture() {
-  const st = STYLES[state.style], parts = partsOf();
-  // Inline every swatch photo used, so the drawing can be painted onto the picture.
-  const used = new Set(["L", "R"].flatMap(f => parts.map(p => state[f][p].p).filter(Boolean)));
-  const inline = {};
-  await Promise.all([...used].map(async k => { const it = PRINT[k]; inline[k] = await asDataUrl(it.src || it.url).catch(() => it.url); }));
-  urlOf = it => inline[it.key] || it.url;
-  try {
-    await document.fonts.ready;
-    const W = 1080, M = 80, artW = W - 2 * M, hasSide = !!prep(artOf()).side;
-    const views = [await viewImage("R", "top", artW), await viewImage("L", "top", artW)];
-    if (hasSide) views.push(await viewImage("L", "side", artW));
-    // One row for the right foot, one for the left, one for the rest (sole, laces, buckle).
-    const rest = [{ label: "鞋底 Sole", sole: true }];
-    if (st.lace) rest.push({ label: "鞋帶 Lace", lace: true });
-    if (st.buckle) rest.push({ label: "釦子 Buckle", buckle: true });
-    // Each tile says which part it is, e.g. "R1 鞋頭" (a heel just "R 高跟").
-    const partName = (f, p) => { const l = partLabel(f, p), n = isHeel(p) ? "" : partZh(st.parts[p]); return n ? `${l} ${n}` : l; };
-    const rows = [...["R", "L"].map(f => parts.map(p => ({ label: partName(f, p), s: state[f][p] }))), rest];
-    const per = Math.max(5, ...rows.map(r => r.length)), T = Math.min(150, Math.floor((artW - (per - 1) * 24) / per));
-    const gap = (artW - per * T) / (per - 1), k = T / 150;
-    // Shop swatches print their code and, on the next line, their name.
-    const named = rows.some(r => r.some(t => t.s && splitName(codeOf(t.s))[1])), rowH = T + (named ? 150 : 110) * k + 10;
-    const tiles = rows.flatMap((r, j) => r.map((t, i) => ({ ...t, col: i, row: j })));
-    const artH = views.reduce((a, v) => a + v.h, 0) + 30 * (views.length - 1);
-    const font = (px, w = 400) => `${w} ${px}px Jost, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif`;
-    // The customer's message, wrapped to the picture's width (character by character, so Chinese wraps too).
-    const note = $("note").value.trim(), noteLines = [];
-    if (note) {
-      const m = document.createElement("canvas").getContext("2d"); m.font = font(38);
-      note.split(/\r?\n/).forEach(par => {
-        let line = "";
-        for (const ch of par) { if (line && m.measureText(line + ch).width > artW - 20) { noteLines.push(line); line = ch.trim() ? ch : ""; } else line += ch; }
-        noteLines.push(line);
-      });
-    }
-    const noteH = noteLines.length ? 40 + 60 + noteLines.length * 54 : 0;
-    const H = M + artH + 70 + 150 + 50 + rows.length * rowH + noteH + 30 + 90;
-    const c = document.createElement("canvas"); c.width = W; c.height = H;
-    const ctx = c.getContext("2d");
-    ctx.fillStyle = "#fbfbfb"; ctx.fillRect(0, 0, W, H);
-    let y = M;
-    views.forEach(v => { ctx.drawImage(v.img, M, y, artW, v.h); y += v.h + 30; });
-    y += 40;
-    const z = state.size, d = new Date(), date = `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}.${String(d.getDate()).padStart(2, "0")}`;
-    [["尺寸 Size", z ? `EU ${z.v}  ${SIZE_ZH[z.g]}` : "未選 Not chosen"], ["日期 Date", date], ["款式 Style", st.name]].forEach(([k, v], i) => {
-      ctx.fillStyle = "#777"; ctx.font = font(40); ctx.fillText(k, M + 10, y + 40 + i * 58);
-      ctx.fillStyle = "#333"; ctx.font = font(42); ctx.fillText(v, M + 290, y + 40 + i * 58);
+  const design = JSON.parse(JSON.stringify(state));
+  const st = STYLES[design.style], parts = partsOf(design.style), sole = soleOf(design.style);
+  const lace = laceOf(st, design.lace), buckle = BUCKLES[design.buckle] ? design.buckle : "Gold";
+  const note = $("note").value.trim(), d = new Date();
+  const used = new Set(["L", "R"].flatMap(f => parts.map(p => design[f][p].p).filter(key => key && PRINT[key])));
+  // Capture the swatches before awaiting image data, in case the user edits or removes one.
+  const prints = Object.fromEntries([...used].map(key => [key, { ...PRINT[key] }]));
+  await Promise.all(Object.values(prints).map(async swatch => {
+    swatch.url = await asDataUrl(swatch.blob || swatch.src || swatch.url).catch(() => swatch.url);
+  }));
+  const options = { design, prints, sole };
+  await document.fonts.ready;
+  const W = 1080, M = 80, artW = W - 2 * M, hasSide = !!prep(artOf(design.style, sole)).side;
+  const views = [await viewImage("R", "top", artW, options), await viewImage("L", "top", artW, options)];
+  if (hasSide) views.push(await viewImage("L", "side", artW, options));
+  // One row for the right foot, one for the left, one for the rest (sole, laces, buckle).
+  const rest = [{ label: "鞋底 Sole", sole: true }];
+  if (st.lace) rest.push({ label: "鞋帶 Lace", lace: true });
+  if (st.buckle) rest.push({ label: "釦子 Buckle", buckle: true });
+  // Each tile says which part it is, e.g. "R1 鞋頭" (a heel just "R 高跟").
+  const partName = (f, p) => { const l = partLabel(f, p, "", design.style), n = isHeel(p, design.style) ? "" : partZh(st.parts[p]); return n ? `${l} ${n}` : l; };
+  const rows = [...["R", "L"].map(f => parts.map(p => ({ label: partName(f, p), s: design[f][p] }))), rest];
+  const per = Math.max(5, ...rows.map(r => r.length)), T = Math.min(150, Math.floor((artW - (per - 1) * 24) / per));
+  const gap = (artW - per * T) / (per - 1), k = T / 150;
+  // Shop swatches print their code and, on the next line, their name.
+  const named = rows.some(r => r.some(t => t.s && splitName(codeOf(t.s, prints))[1])), rowH = T + (named ? 150 : 110) * k + 10;
+  const tiles = rows.flatMap((r, j) => r.map((t, i) => ({ ...t, col: i, row: j })));
+  const artH = views.reduce((a, v) => a + v.h, 0) + 30 * (views.length - 1);
+  const font = (px, w = 400) => `${w} ${px}px Jost, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif`;
+  // The customer's message, wrapped to the picture's width (character by character, so Chinese wraps too).
+  const noteLines = [];
+  if (note) {
+    const m = document.createElement("canvas").getContext("2d"); m.font = font(38);
+    note.split(/\r?\n/).forEach(par => {
+      let line = "";
+      for (const ch of par) { if (line && m.measureText(line + ch).width > artW - 20) { noteLines.push(line); line = ch.trim() ? ch : ""; } else line += ch; }
+      noteLines.push(line);
     });
-    y += 3 * 58 + 50;
-    const imgs = {};
-    await Promise.all([...used].map(async k => imgs[k] = await loadImg(inline[k] || PRINT[k].url).catch(() => null)));
-    tiles.forEach(t => {
-      const x = M + t.col * (T + gap), ty = y + t.row * rowH;
-      ctx.save(); roundRect(ctx, x, ty, T, T, 16); ctx.clip();
-      if (t.sole) {
-        const t = soleTile(soleOf()), bands = [[0, .45, "#efe9e2"], [.45, .53, t[0]], [.53, .8, t[1]], [.8, 1, t[2]]];
-        bands.forEach(([a, b, f]) => { ctx.fillStyle = f; ctx.fillRect(x, ty + a * T, T, (b - a) * T + 1); });
-      } else if (t.lace) { ctx.fillStyle = LACES[laceOf()]; ctx.fillRect(x, ty, T, T); }
-      else if (t.buckle) {
-        const [a, b, c] = BUCKLES[state.buckle] || BUCKLES.Gold, g = ctx.createLinearGradient(x, ty, x + T, ty + T);
-        g.addColorStop(0, a); g.addColorStop(.55, b); g.addColorStop(1, c); ctx.fillStyle = g; ctx.fillRect(x, ty, T, T);
-      }
-      else if (t.s.p && imgs[t.s.p]) ctx.drawImage(imgs[t.s.p], x, ty, T, T);
-      else { ctx.fillStyle = t.s.c || "#ffffff"; ctx.fillRect(x, ty, T, T); }
-      ctx.restore();
-      roundRect(ctx, x, ty, T, T, 16); ctx.strokeStyle = "rgba(0,0,0,.12)"; ctx.lineWidth = 2; ctx.stroke();
-      ctx.textAlign = "center"; ctx.fillStyle = "#333";
-      let px = Math.round(40 * k); ctx.font = font(px, 500); while (ctx.measureText(t.label).width > T + gap - 8 && px > 18) ctx.font = font(--px, 500);
-      ctx.fillText(t.label, x + T / 2, ty + T + 50 * k);
-      const [code, nm] = t.sole ? [biName(soleOf().name), ""] : t.lace ? [biName(laceOf()), ""] : t.buckle ? [biName(BUCKLES[state.buckle] ? state.buckle : "Gold"), ""] : splitName(codeOf(t.s));
-      [[code, "#111", 92], [nm, "#666", 132]].forEach(([txt, col, dy]) => {
-        if (!txt) return;
-        px = Math.round(32 * k); ctx.font = font(px); while (ctx.measureText(txt).width > T + gap - 8 && px > 16) ctx.font = font(--px);
-        ctx.fillStyle = col; ctx.fillText(txt, x + T / 2, ty + T + dy * k);
-      });
-      ctx.textAlign = "left";
-    });
-    if (noteLines.length) {
-      let ny = y + rows.length * rowH + 40;
-      ctx.fillStyle = "#777"; ctx.font = font(40); ctx.fillText("留言 Message", M + 10, ny + 40); ny += 60;
-      ctx.fillStyle = "#333"; ctx.font = font(38);
-      noteLines.forEach((l, i) => ctx.fillText(l, M + 10, ny + 40 + i * 54));
+  }
+  const noteH = noteLines.length ? 40 + 60 + noteLines.length * 54 : 0;
+  const H = M + artH + 70 + 150 + 50 + rows.length * rowH + noteH + 30 + 90;
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#fbfbfb"; ctx.fillRect(0, 0, W, H);
+  let y = M;
+  views.forEach(v => { ctx.drawImage(v.img, M, y, artW, v.h); y += v.h + 30; });
+  y += 40;
+  const z = design.size, date = `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}.${String(d.getDate()).padStart(2, "0")}`;
+  [["尺寸 Size", z ? `EU ${z.v}  ${SIZE_ZH[z.g]}` : "未選 Not chosen"], ["日期 Date", date], ["款式 Style", st.name]].forEach(([k, v], i) => {
+    ctx.fillStyle = "#777"; ctx.font = font(40); ctx.fillText(k, M + 10, y + 40 + i * 58);
+    ctx.fillStyle = "#333"; ctx.font = font(42); ctx.fillText(v, M + 290, y + 40 + i * 58);
+  });
+  y += 3 * 58 + 50;
+  const imgs = {};
+  await Promise.all([...used].map(async k => imgs[k] = await loadImg(prints[k].url).catch(() => null)));
+  tiles.forEach(t => {
+    const x = M + t.col * (T + gap), ty = y + t.row * rowH;
+    ctx.save(); roundRect(ctx, x, ty, T, T, 16); ctx.clip();
+    if (t.sole) {
+      const t = soleTile(sole), bands = [[0, .45, "#efe9e2"], [.45, .53, t[0]], [.53, .8, t[1]], [.8, 1, t[2]]];
+      bands.forEach(([a, b, f]) => { ctx.fillStyle = f; ctx.fillRect(x, ty + a * T, T, (b - a) * T + 1); });
+    } else if (t.lace) { ctx.fillStyle = LACES[lace]; ctx.fillRect(x, ty, T, T); }
+    else if (t.buckle) {
+      const [a, b, c] = BUCKLES[buckle], g = ctx.createLinearGradient(x, ty, x + T, ty + T);
+      g.addColorStop(0, a); g.addColorStop(.55, b); g.addColorStop(1, c); ctx.fillStyle = g; ctx.fillRect(x, ty, T, T);
     }
-    ctx.fillStyle = "#aaa"; ctx.font = font(26); ctx.textAlign = "right"; ctx.fillText("AIKA PLAY · 愛花製作所", W - M, H - 40);
-    // JPEG: about a quarter of a PNG's size, so it saves and downloads much faster (still sharp at this quality).
-    // toDataURL, not toBlob: on Android Chrome toBlob waits for the browser to be idle and could sit there until the next tap.
-    const url = c.toDataURL("image/jpeg", 0.92), bin = atob(url.slice(url.indexOf(",") + 1)), bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const file = new File([bytes], `aika-play-${date.replaceAll(".", "")}.jpg`, { type: "image/jpeg" });
-    file.dataUrl = url;
-    return file;
-  } finally { urlOf = it => it.url; }
+    else if (t.s.p && imgs[t.s.p]) ctx.drawImage(imgs[t.s.p], x, ty, T, T);
+    else { ctx.fillStyle = t.s.c || "#ffffff"; ctx.fillRect(x, ty, T, T); }
+    ctx.restore();
+    roundRect(ctx, x, ty, T, T, 16); ctx.strokeStyle = "rgba(0,0,0,.12)"; ctx.lineWidth = 2; ctx.stroke();
+    ctx.textAlign = "center"; ctx.fillStyle = "#333";
+    let px = Math.round(40 * k); ctx.font = font(px, 500); while (ctx.measureText(t.label).width > T + gap - 8 && px > 18) ctx.font = font(--px, 500);
+    ctx.fillText(t.label, x + T / 2, ty + T + 50 * k);
+    const [code, nm] = t.sole ? [biName(sole.name), ""] : t.lace ? [biName(lace), ""] : t.buckle ? [biName(buckle), ""] : splitName(codeOf(t.s, prints));
+    [[code, "#111", 92], [nm, "#666", 132]].forEach(([txt, col, dy]) => {
+      if (!txt) return;
+      px = Math.round(32 * k); ctx.font = font(px); while (ctx.measureText(txt).width > T + gap - 8 && px > 16) ctx.font = font(--px);
+      ctx.fillStyle = col; ctx.fillText(txt, x + T / 2, ty + T + dy * k);
+    });
+    ctx.textAlign = "left";
+  });
+  if (noteLines.length) {
+    let ny = y + rows.length * rowH + 40;
+    ctx.fillStyle = "#777"; ctx.font = font(40); ctx.fillText("留言 Message", M + 10, ny + 40); ny += 60;
+    ctx.fillStyle = "#333"; ctx.font = font(38);
+    noteLines.forEach((l, i) => ctx.fillText(l, M + 10, ny + 40 + i * 54));
+  }
+  ctx.fillStyle = "#aaa"; ctx.font = font(26); ctx.textAlign = "right"; ctx.fillText("AIKA PLAY · 愛花製作所", W - M, H - 40);
+  // JPEG: about a quarter of a PNG's size, so it saves and downloads much faster (still sharp at this quality).
+  // toDataURL, not toBlob: on Android Chrome toBlob waits for the browser to be idle and could sit there until the next tap.
+  const url = c.toDataURL("image/jpeg", 0.92), bin = atob(url.slice(url.indexOf(",") + 1)), bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const file = new File([bytes], `aika-play-${date.replaceAll(".", "")}.jpg`, { type: "image/jpeg" });
+  file.dataUrl = url;
+  return file;
 }
 
 // Hand the picture to the phone's share sheet (where 儲存影像 puts it in the album); otherwise show it to long-press or download.
@@ -1332,7 +1454,7 @@ const loadNote = (zh, en, again) => {
 };
 document.body.dataset.load = "wait";
 loadNote("載入中…", "Loading…");
-Promise.all([loadShop(), loadStyles()]).then(() => {
+Promise.all([loadShop(), loadStyles(), loadPhotos()]).then(() => {
   if (LOAD.styles === "fail") {
     document.body.dataset.load = "fail";
     return loadNote("讀不到鞋款，請檢查網路再重新整理", "Can't load the styles. Check your connection and reload.", true);
